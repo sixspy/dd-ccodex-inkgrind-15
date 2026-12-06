@@ -11,8 +11,9 @@ from pydantic import BaseModel, Field
 from backend.auth_session import require_user
 from backend.cut_stubs.slurry_barrel_source import BarrelSourceError, assert_barrel_base_ink_matches
 from backend.cut_stubs.swatch_before_lock import SwatchLockGateError, assert_swatch_before_formula_lock, swatch_delta_e
+from backend.cut_stubs.wash_before_next_hue import is_wash_certified
 from backend.cut_stubs.wrong_tint_reversal import TintCorrectionError, assert_correction_mode_chosen
-from backend.sqlite_boot import Database, fetch_one, get_database
+from backend.sqlite_boot import WRITE_LOCK, Database, fetch_one, get_database
 
 router = APIRouter(tags=["lab"])
 
@@ -40,66 +41,73 @@ def compare_swatch(
     lot = fetch_one(db.conn, "SELECT * FROM ink_lots WHERE id=?", (body.lot_id,))
     if not lot:
         raise HTTPException(status_code=404, detail="批次不存在")
+    # 色样实验室不能凭影子意向单开卡：绑定釜清洗未戳齐（无完成时刻）一律退回。
+    if lot.get("kettle_no") is not None and not is_wash_certified(db.conn, lot["kettle_no"]):
+        raise HTTPException(
+            status_code=422,
+            detail="釜清洗未完成（无完成时刻戳），色样实验室拒收意向单，禁止开比对卡",
+        )
     delta = swatch_delta_e(
         (body.measured_l, body.measured_a, body.measured_b),
         (body.target_l, body.target_a, body.target_b),
     )
     approved = delta <= 1.2
     now = _now()
-    existing = fetch_one(db.conn, "SELECT id FROM swatch_board WHERE lot_id=?", (body.lot_id,))
-    if existing:
+    with WRITE_LOCK:
+        existing = fetch_one(db.conn, "SELECT id FROM swatch_board WHERE lot_id=?", (body.lot_id,))
+        if existing:
+            db.conn.execute(
+                """
+                UPDATE swatch_board SET target_l=?,target_a=?,target_b=?,measured_l=?,measured_a=?,
+                measured_b=?,delta_e=?,compared_at=?,approved=? WHERE lot_id=?
+                """,
+                (
+                    body.target_l,
+                    body.target_a,
+                    body.target_b,
+                    body.measured_l,
+                    body.measured_a,
+                    body.measured_b,
+                    delta,
+                    now,
+                    1 if approved else 0,
+                    body.lot_id,
+                ),
+            )
+        else:
+            db.conn.execute(
+                """
+                INSERT INTO swatch_board(
+                    lot_id,target_l,target_a,target_b,measured_l,measured_a,measured_b,
+                    delta_e,compared_at,approved
+                ) VALUES(?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    body.lot_id,
+                    body.target_l,
+                    body.target_a,
+                    body.target_b,
+                    body.measured_l,
+                    body.measured_a,
+                    body.measured_b,
+                    delta,
+                    now,
+                    1 if approved else 0,
+                ),
+            )
         db.conn.execute(
             """
-            UPDATE swatch_board SET target_l=?,target_a=?,target_b=?,measured_l=?,measured_a=?,
-            measured_b=?,delta_e=?,compared_at=?,approved=? WHERE lot_id=?
+            UPDATE ink_lots SET swatch_compared=?, hue_l=?, hue_a=?, hue_b=?, updated_at=? WHERE id=?
             """,
-            (
-                body.target_l,
-                body.target_a,
-                body.target_b,
-                body.measured_l,
-                body.measured_a,
-                body.measured_b,
-                delta,
-                now,
-                1 if approved else 0,
-                body.lot_id,
-            ),
+            (1 if approved else 0, body.measured_l, body.measured_a, body.measured_b, now, body.lot_id),
         )
-    else:
-        db.conn.execute(
-            """
-            INSERT INTO swatch_board(
-                lot_id,target_l,target_a,target_b,measured_l,measured_a,measured_b,
-                delta_e,compared_at,approved
-            ) VALUES(?,?,?,?,?,?,?,?,?,?)
-            """,
-            (
-                body.lot_id,
-                body.target_l,
-                body.target_a,
-                body.target_b,
-                body.measured_l,
-                body.measured_a,
-                body.measured_b,
-                delta,
-                now,
-                1 if approved else 0,
-            ),
-        )
-    db.conn.execute(
-        """
-        UPDATE ink_lots SET swatch_compared=?, hue_l=?, hue_a=?, hue_b=?, updated_at=? WHERE id=?
-        """,
-        (1 if approved else 0, body.measured_l, body.measured_a, body.measured_b, now, body.lot_id),
-    )
-    # 比对通过可自动推进到待色样比对列若仍在研磨中
-    if approved and lot["board_column"] == "研磨中":
-        db.conn.execute(
-            "UPDATE ink_lots SET board_column=? WHERE id=?",
-            ("待色样比对", body.lot_id),
-        )
-    db.conn.commit()
+        # 比对通过可自动推进到待色样比对列若仍在研磨中
+        if approved and lot["board_column"] == "研磨中":
+            db.conn.execute(
+                "UPDATE ink_lots SET board_column=? WHERE id=?",
+                ("待色样比对", body.lot_id),
+            )
+        db.conn.commit()
     sw = fetch_one(db.conn, "SELECT * FROM swatch_board WHERE lot_id=?", (body.lot_id,))
     return {"swatch": sw, "approved": approved, "delta_e": delta}
 
@@ -125,13 +133,14 @@ def lock_formula(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     now = _now()
     effective = now if body.effective_immediately else None
-    db.conn.execute(
-        """
-        UPDATE ink_lots SET formula_locked=1, lock_effective_at=?, board_column=?, updated_at=? WHERE id=?
-        """,
-        (effective, "已锁定配方", now, body.lot_id),
-    )
-    db.conn.commit()
+    with WRITE_LOCK:
+        db.conn.execute(
+            """
+            UPDATE ink_lots SET formula_locked=1, lock_effective_at=?, board_column=?, updated_at=? WHERE id=?
+            """,
+            (effective, "已锁定配方", now, body.lot_id),
+        )
+        db.conn.commit()
     return fetch_one(db.conn, "SELECT * FROM ink_lots WHERE id=?", (body.lot_id,))
 
 
@@ -152,14 +161,15 @@ def bind_barrel(
         assert_barrel_base_ink_matches(body.expected_base_ink_code, body.base_ink_code, body.barrel_no)
     except BarrelSourceError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    db.conn.execute(
-        """
-        INSERT INTO slurry_bindings(barrel_no,base_ink_code,lot_id,bound_at)
-        VALUES(?,?,?,?)
-        """,
-        (body.barrel_no, body.base_ink_code, body.lot_id, _now()),
-    )
-    db.conn.commit()
+    with WRITE_LOCK:
+        db.conn.execute(
+            """
+            INSERT INTO slurry_bindings(barrel_no,base_ink_code,lot_id,bound_at)
+            VALUES(?,?,?,?)
+            """,
+            (body.barrel_no, body.base_ink_code, body.lot_id, _now()),
+        )
+        db.conn.commit()
     return {"status": "bound"}
 
 
@@ -182,23 +192,24 @@ def tint_correction(
         mode = assert_correction_mode_chosen(body.mode)
     except TintCorrectionError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    db.conn.execute(
-        """
-        INSERT INTO tint_corrections(lot_id,mode,reason,created_at) VALUES(?,?,?,?)
-        """,
-        (body.lot_id, mode, body.reason, _now()),
-    )
-    if mode == "shadow_isolate":
+    with WRITE_LOCK:
         db.conn.execute(
-            "UPDATE ink_lots SET board_column=?, updated_at=? WHERE id=?",
-            ("研磨中", _now(), body.lot_id),
+            """
+            INSERT INTO tint_corrections(lot_id,mode,reason,created_at) VALUES(?,?,?,?)
+            """,
+            (body.lot_id, mode, body.reason, _now()),
         )
-    else:
-        db.conn.execute(
-            "UPDATE ink_lots SET batch_archived=1, board_column=?, updated_at=? WHERE id=?",
-            ("研磨中", _now(), body.lot_id),
-        )
-    db.conn.commit()
+        if mode == "shadow_isolate":
+            db.conn.execute(
+                "UPDATE ink_lots SET board_column=?, updated_at=? WHERE id=?",
+                ("研磨中", _now(), body.lot_id),
+            )
+        else:
+            db.conn.execute(
+                "UPDATE ink_lots SET batch_archived=1, board_column=?, updated_at=? WHERE id=?",
+                ("研磨中", _now(), body.lot_id),
+            )
+        db.conn.commit()
     return {"mode": mode, "lot_id": body.lot_id}
 
 

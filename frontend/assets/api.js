@@ -121,6 +121,36 @@
         body: JSON.stringify({ kettle_no: kettleNo, passed: true }),
       });
     },
+    washStart(kettleNo, targetHue) {
+      return request("/api/wash/start", {
+        method: "POST",
+        body: JSON.stringify({ kettle_no: kettleNo, target_hue: targetHue }),
+      });
+    },
+    washIntent(kettleNo, nextHue) {
+      return request("/api/wash/intent", {
+        method: "POST",
+        body: JSON.stringify({ kettle_no: kettleNo, next_hue: nextHue }),
+      });
+    },
+    washPromote(kettleNo, nextHue) {
+      return request("/api/wash/promote", {
+        method: "POST",
+        body: JSON.stringify({ kettle_no: kettleNo, next_hue: nextHue }),
+      });
+    },
+    washIntents(kettleNo) {
+      return request("/api/wash/intents/" + kettleNo);
+    },
+    washSwitches(kettleNo) {
+      return request("/api/wash/switches/" + kettleNo);
+    },
+    grindStart(kettleNo, nextHue) {
+      return request("/api/kettles/" + kettleNo + "/grind-start", {
+        method: "POST",
+        body: JSON.stringify({ next_hue: nextHue }),
+      });
+    },
   };
 
   global.InkApi = api;

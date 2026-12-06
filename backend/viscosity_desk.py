@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field
 
 from backend.auth_session import require_user
 from backend.cut_stubs.viscometer_ban_eye import ViscometerEyeBanError, assert_no_eye_substitute_when_offline
-from backend.sqlite_boot import Database, fetch_all, fetch_one, get_database
+from backend.sqlite_boot import WRITE_LOCK, Database, fetch_all, fetch_one, get_database
 
 router = APIRouter(prefix="/api/viscosity", tags=["viscosity"])
 
@@ -41,28 +41,29 @@ def add_reading(
     except ViscometerEyeBanError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     now = _now()
-    db.conn.execute(
-        """
-        INSERT INTO viscosity_readings(
-            lot_id,reading_cp,instrument_online,eye_substitute_flag,operator_note,taken_at
-        ) VALUES(?,?,?,?,?,?)
-        """,
-        (
-            body.lot_id,
-            body.reading_cp,
-            1 if body.instrument_online else 0,
-            1 if body.eye_substitute_flag else 0,
-            body.operator_note,
-            now,
-        ),
-    )
-    band_ok = 18.0 <= body.reading_cp <= 42.0 and body.instrument_online and not body.eye_substitute_flag
-    if band_ok:
+    with WRITE_LOCK:
         db.conn.execute(
-            "UPDATE ink_lots SET viscosity_pass=1, updated_at=? WHERE id=?",
-            (now, body.lot_id),
+            """
+            INSERT INTO viscosity_readings(
+                lot_id,reading_cp,instrument_online,eye_substitute_flag,operator_note,taken_at
+            ) VALUES(?,?,?,?,?,?)
+            """,
+            (
+                body.lot_id,
+                body.reading_cp,
+                1 if body.instrument_online else 0,
+                1 if body.eye_substitute_flag else 0,
+                body.operator_note,
+                now,
+            ),
         )
-    db.conn.commit()
+        band_ok = 18.0 <= body.reading_cp <= 42.0 and body.instrument_online and not body.eye_substitute_flag
+        if band_ok:
+            db.conn.execute(
+                "UPDATE ink_lots SET viscosity_pass=1, updated_at=? WHERE id=?",
+                (now, body.lot_id),
+            )
+        db.conn.commit()
     return {
         "reading_cp": body.reading_cp,
         "viscosity_pass": band_ok,

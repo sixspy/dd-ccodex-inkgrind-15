@@ -14,6 +14,7 @@ from backend.cut_stubs.release_dual_stamp import DualStampError, assert_dual_sta
 from backend.cut_stubs.swatch_before_lock import SwatchLockGateError
 from backend.sqlite_boot import (
     BOARD_COLUMNS,
+    WRITE_LOCK,
     Database,
     fetch_all,
     fetch_one,
@@ -146,37 +147,37 @@ def create_lot(
     if dup:
         raise HTTPException(status_code=409, detail="批号已存在")
     now = _now()
-    cur = db.conn.execute(
-        """
-        INSERT INTO ink_lots(
-            lot_code,hue_name,board_column,kettle_no,trial_batch,notes,created_at,updated_at
-        ) VALUES(?,?,?,?,?,?,?,?)
-        """,
-        (
-            body.lot_code,
-            body.hue_name,
-            BOARD_COLUMNS[0],
-            body.kettle_no,
-            1 if body.trial_batch else 0,
-            body.notes,
-            now,
-            now,
-        ),
-    )
-    lot_id = cur.lastrowid
-    db.conn.execute(
-        "INSERT INTO dispatch_slots(lot_id,schedulable,marked_retail,priority) VALUES(?,0,0,50)",
-        (lot_id,),
-    )
-    db.conn.commit()
-    db.conn.execute(
-        """
-        INSERT INTO board_audit(lot_id,from_column,to_column,actor,detail,created_at)
-        VALUES(?,?,?,?,?,?)
-        """,
-        (lot_id, None, BOARD_COLUMNS[0], user["username"], "新建批次", now),
-    )
-    db.conn.commit()
+    with WRITE_LOCK:
+        cur = db.conn.execute(
+            """
+            INSERT INTO ink_lots(
+                lot_code,hue_name,board_column,kettle_no,trial_batch,notes,created_at,updated_at
+            ) VALUES(?,?,?,?,?,?,?,?)
+            """,
+            (
+                body.lot_code,
+                body.hue_name,
+                BOARD_COLUMNS[0],
+                body.kettle_no,
+                1 if body.trial_batch else 0,
+                body.notes,
+                now,
+                now,
+            ),
+        )
+        lot_id = cur.lastrowid
+        db.conn.execute(
+            "INSERT INTO dispatch_slots(lot_id,schedulable,marked_retail,priority) VALUES(?,0,0,50)",
+            (lot_id,),
+        )
+        db.conn.execute(
+            """
+            INSERT INTO board_audit(lot_id,from_column,to_column,actor,detail,created_at)
+            VALUES(?,?,?,?,?,?)
+            """,
+            (lot_id, None, BOARD_COLUMNS[0], user["username"], "新建批次", now),
+        )
+        db.conn.commit()
     return lot_card(db.conn, lot_id)
 
 
@@ -214,23 +215,24 @@ def advance_lot(
     except (FinenessGateError, DualStampError, SwatchLockGateError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     now = _now()
-    db.conn.execute(
-        "UPDATE ink_lots SET board_column=?, updated_at=? WHERE id=?",
-        (target, now, lot_id),
-    )
-    if target == "可调度":
+    with WRITE_LOCK:
         db.conn.execute(
-            "UPDATE dispatch_slots SET schedulable=1 WHERE lot_id=?",
-            (lot_id,),
+            "UPDATE ink_lots SET board_column=?, updated_at=? WHERE id=?",
+            (target, now, lot_id),
         )
-    db.conn.execute(
-        """
-        INSERT INTO board_audit(lot_id,from_column,to_column,actor,detail,created_at)
-        VALUES(?,?,?,?,?,?)
-        """,
-        (lot_id, current, target, user["username"], "看板移栏", now),
-    )
-    db.conn.commit()
+        if target == "可调度":
+            db.conn.execute(
+                "UPDATE dispatch_slots SET schedulable=1 WHERE lot_id=?",
+                (lot_id,),
+            )
+        db.conn.execute(
+            """
+            INSERT INTO board_audit(lot_id,from_column,to_column,actor,detail,created_at)
+            VALUES(?,?,?,?,?,?)
+            """,
+            (lot_id, current, target, user["username"], "看板移栏", now),
+        )
+        db.conn.commit()
     return lot_card(db.conn, lot_id)
 
 
@@ -264,13 +266,14 @@ def record_fineness(
     db: Database = Depends(get_database),
 ) -> dict[str, Any]:
     passed = body.hegman >= 7.0
-    db.conn.execute(
-        """
-        UPDATE ink_lots SET fineness_hegman=?, fineness_pass=?, updated_at=? WHERE id=?
-        """,
-        (body.hegman, 1 if passed else 0, _now(), lot_id),
-    )
-    db.conn.commit()
+    with WRITE_LOCK:
+        db.conn.execute(
+            """
+            UPDATE ink_lots SET fineness_hegman=?, fineness_pass=?, updated_at=? WHERE id=?
+            """,
+            (body.hegman, 1 if passed else 0, _now(), lot_id),
+        )
+        db.conn.commit()
     return lot_card(db.conn, lot_id)
 
 
@@ -298,13 +301,14 @@ def patch_hue(
         assert_hue_locked_when_formula_pending(lot, editing=True)
     except (ArchivedHueError, PrelockHueError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    db.conn.execute(
-        """
-        UPDATE ink_lots SET hue_l=?, hue_a=?, hue_b=?, updated_at=? WHERE id=?
-        """,
-        (body.hue_l, body.hue_a, body.hue_b, _now(), lot_id),
-    )
-    db.conn.commit()
+    with WRITE_LOCK:
+        db.conn.execute(
+            """
+            UPDATE ink_lots SET hue_l=?, hue_a=?, hue_b=?, updated_at=? WHERE id=?
+            """,
+            (body.hue_l, body.hue_a, body.hue_b, _now(), lot_id),
+        )
+        db.conn.commit()
     return lot_card(db.conn, lot_id)
 
 
@@ -317,9 +321,10 @@ def apply_release_stamp(
     lot = fetch_one(db.conn, "SELECT * FROM ink_lots WHERE id=?", (lot_id,))
     if not lot or not lot["fineness_pass"] or not lot["viscosity_pass"]:
         raise HTTPException(status_code=422, detail="细度或粘度未达标，无法双戳")
-    db.conn.execute(
-        "UPDATE ink_lots SET release_stamped=1, updated_at=? WHERE id=?",
-        (_now(), lot_id),
-    )
-    db.conn.commit()
+    with WRITE_LOCK:
+        db.conn.execute(
+            "UPDATE ink_lots SET release_stamped=1, updated_at=? WHERE id=?",
+            (_now(), lot_id),
+        )
+        db.conn.commit()
     return lot_card(db.conn, lot_id)

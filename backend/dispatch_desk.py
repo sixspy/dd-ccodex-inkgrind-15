@@ -10,7 +10,8 @@ from pydantic import BaseModel, Field
 
 from backend.auth_session import require_user
 from backend.cut_stubs.trial_batch_retail_tag import TrialRetailError, assert_trial_not_marked_retail, dispatch_label
-from backend.sqlite_boot import Database, fetch_all, fetch_one, get_database
+from backend.cut_stubs.wash_before_next_hue import is_wash_certified
+from backend.sqlite_boot import WRITE_LOCK, Database, fetch_all, fetch_one, get_database
 
 router = APIRouter(prefix="/api/dispatch", tags=["dispatch"])
 
@@ -36,6 +37,9 @@ def dispatch_queue(
     )
     items = []
     for row in rows:
+        # 调度队列不能收未清洗的新色：绑定釜没有带完成时刻的清洗戳即拦下。
+        if row["kettle_no"] is not None and not is_wash_certified(db.conn, row["kettle_no"]):
+            continue
         items.append(
             {
                 "lot_id": row["id"],
@@ -71,19 +75,20 @@ def mark_retail(
         assert_trial_not_marked_retail(lot, body.mark_retail)
     except TrialRetailError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    db.conn.execute(
-        """
-        UPDATE ink_lots SET sale_color_code=?, updated_at=? WHERE id=?
-        """,
-        (body.sale_color_code, _now(), body.lot_id),
-    )
-    db.conn.execute(
-        """
-        UPDATE dispatch_slots SET marked_retail=? WHERE lot_id=?
-        """,
-        (1 if body.mark_retail else 0, body.lot_id),
-    )
-    db.conn.commit()
+    with WRITE_LOCK:
+        db.conn.execute(
+            """
+            UPDATE ink_lots SET sale_color_code=?, updated_at=? WHERE id=?
+            """,
+            (body.sale_color_code, _now(), body.lot_id),
+        )
+        db.conn.execute(
+            """
+            UPDATE dispatch_slots SET marked_retail=? WHERE lot_id=?
+            """,
+            (1 if body.mark_retail else 0, body.lot_id),
+        )
+        db.conn.commit()
     return {"lot_id": body.lot_id, "sale_color_code": body.sale_color_code}
 
 
@@ -98,11 +103,12 @@ def set_priority(
     user: dict[str, Any] = Depends(require_user),
     db: Database = Depends(get_database),
 ) -> dict[str, Any]:
-    db.conn.execute(
-        "UPDATE dispatch_slots SET priority=? WHERE lot_id=?",
-        (body.priority, body.lot_id),
-    )
-    db.conn.commit()
+    with WRITE_LOCK:
+        db.conn.execute(
+            "UPDATE dispatch_slots SET priority=? WHERE lot_id=?",
+            (body.priority, body.lot_id),
+        )
+        db.conn.commit()
     return {"lot_id": body.lot_id, "priority": body.priority}
 
 

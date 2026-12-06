@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel, Field
 
 from backend.sqlite_boot import (
+    WRITE_LOCK,
     Database,
     fetch_one,
     get_database,
@@ -40,11 +41,12 @@ def _now() -> datetime:
 def create_session(db: Database, user_id: int) -> str:
     token = secrets.token_urlsafe(32)
     expires = (_now() + timedelta(hours=SESSION_HOURS)).replace(microsecond=0).isoformat()
-    db.conn.execute(
-        "INSERT INTO sessions(token,user_id,expires_at) VALUES(?,?,?)",
-        (token, user_id, expires),
-    )
-    db.conn.commit()
+    with WRITE_LOCK:
+        db.conn.execute(
+            "INSERT INTO sessions(token,user_id,expires_at) VALUES(?,?,?)",
+            (token, user_id, expires),
+        )
+        db.conn.commit()
     return token
 
 
@@ -104,8 +106,9 @@ def logout(
 ) -> dict[str, str]:
     if authorization:
         token = authorization.removeprefix("Bearer ").strip()
-        db.conn.execute("DELETE FROM sessions WHERE token=?", (token,))
-        db.conn.commit()
+        with WRITE_LOCK:
+            db.conn.execute("DELETE FROM sessions WHERE token=?", (token,))
+            db.conn.commit()
     return {"status": "ok"}
 
 
@@ -124,11 +127,12 @@ def ensure_mixer_demo(db: Database) -> None:
     row = fetch_one(db.conn, "SELECT id FROM users WHERE username=?", ("mixer01",))
     if row:
         return
-    db.conn.execute(
-        """
-        INSERT INTO users(username,password_hash,display_name,role,created_at)
-        VALUES(?,?,?,?,datetime('now'))
-        """,
-        ("mixer01", password_digest("mixer01"), "研磨员一号", "operator"),
-    )
-    db.conn.commit()
+    with WRITE_LOCK:
+        db.conn.execute(
+            """
+            INSERT INTO users(username,password_hash,display_name,role,created_at)
+            VALUES(?,?,?,?,datetime('now'))
+            """,
+            ("mixer01", password_digest("mixer01"), "研磨员一号", "operator"),
+        )
+        db.conn.commit()

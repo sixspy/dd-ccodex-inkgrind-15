@@ -13,7 +13,10 @@ from pathlib import Path
 from typing import Any, Generator, Iterable
 
 _CONN_LOCK = threading.Lock()
-_SCHEMA_VERSION = 4
+# 同步端点跑在线程池里且共享同一连接：sqlite3 的隐式事务会被别的线程
+# 提前 commit，所有写路径必须串行持有这把锁（BEGIN IMMEDIATE 语义）。
+WRITE_LOCK = threading.RLock()
+_SCHEMA_VERSION = 5
 
 DEFAULT_DB = os.environ.get(
     "INKGRIND_DB",
@@ -189,10 +192,51 @@ DDL_STATEMENTS: tuple[str, ...] = (
     );
     """,
     """
+    CREATE TABLE IF NOT EXISTS hue_switch_records (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        kettle_no INTEGER NOT NULL,
+        from_hue TEXT NOT NULL,
+        to_hue TEXT NOT NULL,
+        wash_run_id INTEGER,
+        actor TEXT NOT NULL,
+        switched_at TEXT NOT NULL,
+        UNIQUE(kettle_no, to_hue, switched_at)
+    );
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS hue_shadow_intents (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        kettle_no INTEGER NOT NULL,
+        next_hue TEXT NOT NULL,
+        actor TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        promoted INTEGER NOT NULL DEFAULT 0,
+        promoted_at TEXT,
+        switch_record_id INTEGER
+    );
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS grind_start_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        kettle_no INTEGER NOT NULL,
+        next_hue TEXT NOT NULL,
+        switch_record_id INTEGER NOT NULL,
+        actor TEXT NOT NULL,
+        started_at TEXT NOT NULL,
+        FOREIGN KEY (switch_record_id) REFERENCES hue_switch_records(id)
+    );
+    """,
+    """
     CREATE INDEX IF NOT EXISTS idx_lots_column ON ink_lots(board_column);
     """,
     """
     CREATE INDEX IF NOT EXISTS idx_feed_kettle ON feed_registrations(kettle_no);
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_hue_switch_kettle ON hue_switch_records(kettle_no);
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_shadow_intent_kettle ON hue_shadow_intents(kettle_no);
     """,
 )
 
